@@ -1,0 +1,172 @@
+// =============================================================
+//  勤怠管理アプリケーション  Prisma Schema
+//  - DB: PostgreSQL
+//  - 時刻は全て UTC(DateTime) で保存し、表示/集計時に Asia/Tokyo へ変換する
+// =============================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+  // Supabase等のpooler利用時は directUrl も設定（migrate用）
+  // directUrl = env("DIRECT_URL")
+}
+
+// ----------------------------- Enums -----------------------------
+
+/// ユーザー権限
+enum Role {
+  ADMIN
+  EMPLOYEE
+}
+
+/// 勤怠1日分のステータス（ダッシュボードの状態表示と一致）
+enum AttendanceStatus {
+  NOT_STARTED // 未出勤
+  WORKING     // 勤務中
+  ON_BREAK    // 休憩中
+  FINISHED    // 退勤済
+}
+
+/// 申請種別
+enum RequestType {
+  CORRECTION // 打刻修正
+  PAID_LEAVE // 有給休暇
+  OVERTIME   // 残業
+}
+
+/// 申請ステータス（承認ワークフロー）
+enum RequestStatus {
+  PENDING  // 申請中
+  APPROVED // 承認済
+  REJECTED // 却下
+  CANCELED // 取下げ
+}
+
+// ----------------------------- Models -----------------------------
+
+model User {
+  id           String  @id @default(cuid())
+  email        String? @unique // 任意（ログインは社員IDで行う）
+  passwordHash String
+  name         String
+  employeeId   String  @unique // 社員番号
+  role         Role    @default(EMPLOYEE)
+  department   String? // 所属部署
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // リレーション
+  attendanceRecords AttendanceRecord[]
+  requests          Request[]          @relation("RequestOwner")
+  approvedRequests  Request[]          @relation("RequestApprover")
+  editedLogs        AuditLog[]         @relation("AuditEditor")
+
+  @@index([role])
+  @@map("users")
+}
+
+/// 1ユーザー × 1日 の勤怠実績（出勤〜退勤）
+model AttendanceRecord {
+  id     String @id @default(cuid())
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  /// 勤務「日」。Asia/Tokyo基準の日付の0時をUTCで保持（@db.Dateで日付のみ管理）
+  date DateTime @db.Date
+
+  clockIn  DateTime? // 出勤打刻（UTC）
+  clockOut DateTime? // 退勤打刻（UTC）
+
+  /// 合計休憩時間（分）。BreakRecordから算出してキャッシュ
+  totalBreakTime Int @default(0)
+  /// 実労働時間（分）= (clockOut - clockIn) - totalBreakTime
+  actualWorkTime Int @default(0)
+
+  status AttendanceStatus @default(NOT_STARTED)
+
+  locationIn  String? // 打刻場所（出勤）任意
+  locationOut String? // 打刻場所（退勤）任意
+
+  note String? // 備考
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  breaks    BreakRecord[]
+  auditLogs AuditLog[]
+
+  // 1人1日1レコード
+  @@unique([userId, date])
+  @@index([date])
+  @@map("attendance_records")
+}
+
+/// 休憩区間（1勤怠に複数）
+model BreakRecord {
+  id                 String           @id @default(cuid())
+  attendanceRecordId String
+  attendanceRecord   AttendanceRecord @relation(fields: [attendanceRecordId], references: [id], onDelete: Cascade)
+
+  breakStart DateTime  // 休憩開始（UTC）
+  breakEnd   DateTime? // 休憩終了（UTC）。nullなら休憩中
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([attendanceRecordId])
+  @@map("break_records")
+}
+
+/// 各種申請（修正/有給/残業）
+model Request {
+  id     String @id @default(cuid())
+  userId String
+  user   User   @relation("RequestOwner", fields: [userId], references: [id], onDelete: Cascade)
+
+  type   RequestType
+  status RequestStatus @default(PENDING)
+
+  /// 申請内容。種別ごとに構造が異なるためJSONで保持
+  /// 例(CORRECTION): { "date": "2026-06-01", "clockIn": "09:05", "clockOut": "18:00", "reason": "打刻忘れ" }
+  /// 例(PAID_LEAVE): { "from": "2026-06-10", "to": "2026-06-11", "reason": "私用" }
+  /// 例(OVERTIME):   { "date": "2026-06-01", "minutes": 90, "reason": "リリース対応" }
+  details Json
+
+  adminComment String? // 承認/却下時のコメント
+
+  approvedById String?
+  approvedBy   User?     @relation("RequestApprover", fields: [approvedById], references: [id], onDelete: SetNull)
+  decidedAt    DateTime? // 承認/却下日時
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([userId])
+  @@index([status])
+  @@index([type])
+  @@map("requests")
+}
+
+/// 管理者による実績修正の履歴（元データを上書きせず差分を保持）
+model AuditLog {
+  id                 String            @id @default(cuid())
+  attendanceRecordId String
+  attendanceRecord   AttendanceRecord  @relation(fields: [attendanceRecordId], references: [id], onDelete: Cascade)
+
+  editedById String
+  editedBy   User   @relation("AuditEditor", fields: [editedById], references: [id], onDelete: Cascade)
+
+  /// 変更前/変更後のスナップショット { "before": {...}, "after": {...} }
+  diff   Json
+  reason String? // 修正理由
+
+  createdAt DateTime @default(now())
+
+  @@index([attendanceRecordId])
+  @@map("audit_logs")
+}
